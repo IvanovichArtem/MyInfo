@@ -3,11 +3,15 @@ import pandas as pd
 
 
 def evaluate_catboost_30d(model, train, test, target_col="OST_VAL"):
-    """Evaluate prepared daily rows, indexed by date, in 30-calendar-day blocks.
+    """Evaluate daily rows with a REP_DT column or date index in 30-day blocks.
 
     Each block's feature values must be available at its forecast origin.
     train supplies plot history. test contains model features and actuals.
     """
+    if "REP_DT" in train.columns:
+        train = train.assign(REP_DT=pd.to_datetime(train["REP_DT"])).set_index("REP_DT", drop=False).sort_index()
+    if "REP_DT" in test.columns:
+        test = test.assign(REP_DT=pd.to_datetime(test["REP_DT"])).set_index("REP_DT", drop=False).sort_index()
     dates = test.index
     if not isinstance(dates, pd.DatetimeIndex) or test.empty:
         raise ValueError("Для test нужен непустой индекс дат.")

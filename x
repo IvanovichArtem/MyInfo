@@ -1,68 +1,44 @@
-import numpy as np
-import pandas as pd
-from catboost import CatBoostRegressor
+# Отчёт о прогнозировании остатков в BYN
 
+## 1. Задача и данные
 
-def train_catboost(df, max_months=5):
-    """Обучает модель на каждый горизонт и возвращает модели и метрики."""
-    data = df.copy()
-    data["REP_DT"] = pd.to_datetime(data["REP_DT"]).dt.normalize()
-    data = data.dropna(subset=["REP_DT"]).sort_values("REP_DT")
-    data["OST_VAL"] = pd.to_numeric(data["OST_VAL"], errors="coerce").replace(
-        [np.inf, -np.inf], np.nan
-    )
+- Описать целевой показатель `OST_VAL` — остаток средств физических лиц в млн BYN на закрытие дня. Указать период истории и число дат с известным остатком.
+- Для каждого эксперимента указать дату выдачи и горизонт прогноза. Различать прогноз через 30 дней и через один календарный месяц.
+- Задать точку сравнения. Базовый прогноз на любую будущую дату равен последнему известному остатку.
 
-    series_cols = ["CURENCY"] if "CURENCY" in data else []
-    feature_cols = data.columns.drop(["REP_DT", "OST_VAL"]).tolist()
-    cat_cols = data[feature_cols].select_dtypes(include=["object", "string", "category"]).columns.tolist()
-    for col in cat_cols:
-        data[col] = data[col].astype("string").fillna("__missing__")
+## 2. Что показал разведочный анализ данных (EDA)
 
-    dates = data["REP_DT"].drop_duplicates().reset_index(drop=True)
-    if len(dates) < 3:
-        raise ValueError("Для train, valid и test нужны хотя бы три разные даты.")
-    valid_start = dates.iloc[int(0.6 * len(dates))]
-    test_start = dates.iloc[int(0.8 * len(dates))]
+- **Качество данных.** Указать, сколько дат пропущено, есть ли дубликаты и как пропуски влияют на расчёт дневных изменений.
+- **Динамика остатка.** Показать ряд и его скользящую медиану за 30 дней. Отметить периоды роста и снижения, а также даты крупнейших изменений.
+- **Календарные закономерности.** Сопоставить медиану и разброс остатков по дням недели, на границах месяца и вблизи праздников Беларуси. Рядом с каждой оценкой привести число наблюдений.
 
-    target_keys = [*series_cols, "target_dt"]
-    balances = data[[*series_cols, "REP_DT", "OST_VAL"]].rename(
-        columns={"REP_DT": "target_dt", "OST_VAL": "target"}
-    )
-    origins = data.drop(columns="OST_VAL")
-    models, metrics = {}, []
+Материалы анализа — [ноутбук EDA](../notebooks/eda_calendar.ipynb).
 
-    for months in range(1, max_months + 1):
-        horizon = f"{months}m"
-        sample = origins.assign(target_dt=origins["REP_DT"] + pd.DateOffset(months=months))
-        sample = sample.merge(balances, on=target_keys, validate="many_to_one").dropna(subset=["target"])
+## 3. Гипотезы и способы проверки
 
-        # Будущие остатки для train и valid должны быть известны к началу следующей выборки.
-        train = sample[sample["target_dt"] < valid_start]
-        valid = sample[(sample["REP_DT"] >= valid_start) & (sample["target_dt"] < test_start)]
-        test = sample[sample["REP_DT"] >= test_start]
-        if train.empty or valid.empty or test.empty:
-            print(f"{horizon} пропущен — мало данных (train={len(train)}, valid={len(valid)}, test={len(test)}).")
-            continue
+| Гипотеза | Как оценить результат | Результат и решение |
+|---|---|---|
+| Недавние изменения и тренд помогают прогнозировать будущий остаток. | Сравнить модель с последним остатком на входе и ту же модель с дополнительными признаками истории — лагами, изменениями, скользящими средними и разбросом. | Указать изменение ошибки по горизонтам. |
+| Календарь целевой даты даёт дополнительную информацию. | Сравнить модель на признаках истории с той же моделью после добавления дня недели, границ месяца и праздничных дат. Использовать одни и те же даты прогноза. | Указать, на каких горизонтах и периодах проявился эффект. |
+| Модель с полным набором признаков точнее базового прогноза. | Сопоставить прогноз CatBoost и последний известный остаток на валидации и тесте. | Указать выигрыш или проигрыш по каждому горизонту. |
 
-        model = CatBoostRegressor(
-            iterations=500, loss_function="MAE", random_seed=42,
-            verbose=False, allow_writing_files=False,
-        )
-        model.fit(
-            train[feature_cols], train["target"], cat_features=cat_cols,
-            eval_set=(valid[feature_cols], valid["target"]), early_stopping_rounds=50,
-        )
-        models[horizon] = model
+Для каждой гипотезы записать вывод по выполненному сравнению. Если вклад группы признаков отдельно ещё не измеряли, указать, какой эксперимент нужен. Рейтинг важности признаков помогает выбрать кандидатов для такой проверки.
 
-        for split, rows in [("train", train), ("valid", valid), ("test", test)]:
-            errors = rows[[*series_cols, "target"]].copy()
-            errors["abs_error"] = (errors["target"] - model.predict(rows[feature_cols])).abs()
-            errors["ape"] = 100 * errors["abs_error"] / errors["target"].abs().replace(0, np.nan)
-            scores = errors.assign(horizon=horizon, split=split).groupby(
-                ["horizon", "split", *series_cols], as_index=False
-            ).agg(MAE=("abs_error", "mean"), MAPE_pct=("ape", "mean"), n=("target", "size"))
-            metrics.append(scores)
+Расчёт признаков — [статистические признаки](../src/stat_features.py) и [календарные признаки](../src/calendar_features.py).
 
-    if not metrics:
-        raise ValueError("Для заданных горизонтов не получилось собрать train, valid и test.")
-    return models, pd.concat(metrics, ignore_index=True)
+## 4. Оценка качества прогноза
+
+- Описать границы обучения, валидации и теста. Указать, какие значения остатка были известны на дату выдачи прогноза.
+- Свести результаты по модели, горизонту и проверочному периоду. MAE показывает средний абсолютный промах в млн BYN, RMSE выделяет крупные ошибки. Знак среднего смещения показывает, завышала или занижала модель прогноз.
+
+| Модель | Горизонт | Период | MAE базы, млн BYN | MAE модели, млн BYN | RMSE модели, млн BYN | Среднее смещение, млн BYN |
+|---|---|---|---:|---:|---:|---:|
+| … | … | … | … | … | … | … |
+
+Эксперименты CatBoost — [один календарный месяц](../notebooks/catboost_one_month.ipynb) и [горизонты от 1 до 12 месяцев](../notebooks/catboost_monthly.ipynb).
+
+## 5. Выводы и дальнейшая работа
+
+- Указать, для каких горизонтов модель стоит использовать и где базовый прогноз оказался точнее.
+- Перечислить признаки, для которых проверка показала устойчивое снижение ошибки. Отдельно отметить наблюдения EDA, которые ещё требуют проверки на прогнозах.
+- Выбрать следующую проверку по результатам разбора ошибок. Указать период, горизонт и метрику, по которой будет принято решение.
